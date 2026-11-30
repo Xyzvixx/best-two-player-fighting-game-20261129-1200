@@ -1,3 +1,7 @@
+[![make.fun bounty](https://make.fun/badge/best-two-player-fighting-game-20261129-1200.svg)](https://make.fun/bounty/best-two-player-fighting-game-20261129-1200)
+[![rank](https://make.fun/badge/best-two-player-fighting-game-20261129-1200/Xyzvixx/best-two-player-fighting-game-20261129-1200/rank.svg)](https://make.fun/bounty/best-two-player-fighting-game-20261129-1200)
+[![reward](https://make.fun/badge/best-two-player-fighting-game-20261129-1200/Xyzvixx/best-two-player-fighting-game-20261129-1200/reward.svg)](https://make.fun/bounty/best-two-player-fighting-game-20261129-1200)
+
 # SENJA DUEL — 12 Moves, 4 Ranges, 3 Rounds, 8-Fight Ladder, 12 Combo Trials
 
 [![make.fun](https://img.shields.io/badge/make.fun-best--two--player--fighting--game--20261129--1200-orange)](https://make.fun/c/best-two-player-fighting-game-20261129-1200)
