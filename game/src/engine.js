@@ -44,7 +44,21 @@ import {
 
 import { FIGHTERS, LADDER, TRIALS } from './fighters.js';
 
-function clearCombo(fighter) {
+/**
+ * Preserve a completed combo before clearing its live record.
+ *
+ * Another impact can start a new combo later in this same tick, so the
+ * application cannot reliably detect completion from combo === 0 alone.
+ */
+function clearCombo(match, fighter) {
+  if (fighter.combo > 0) {
+    emitEvent(match, 'combo-end', {
+      attacker: fighter === match.p1 ? 'p1' : 'p2',
+      comboMoves: [...fighter.comboMoves],
+      comboDamage: fighter.comboDamage,
+    });
+  }
+
   fighter.combo = 0;
   fighter.comboDamage = 0;
   fighter.comboMoves = [];
@@ -275,6 +289,8 @@ export function resetRound(match) {
 export function resetMatch(match) {
   match.p1.roundsWon = 0;
   match.p2.roundsWon = 0;
+  match.p1.meter = 0;
+  match.p2.meter = 0;
   match.round = 1;
   match.winner = null;
   match.suddenDeath = false;
@@ -515,8 +531,7 @@ export function resolveHitEvent(match, attacker, defender, move, opts = {}) {
   ) {
     const reflected = Math.max(1, Math.floor(move.damage * COUNTER_MULT));
     attacker.hp = Math.max(0, attacker.hp - reflected);
-    attacker.combo = 0;
-    attacker.comboDamage = 0;
+    clearCombo(match, attacker);
     interruptFighter(attacker);
     setFighterState(attacker, 'hit');
     attacker.stateFrame = 0;
@@ -546,9 +561,7 @@ export function resolveHitEvent(match, attacker, defender, move, opts = {}) {
     attacker.lastAdvantage = -(move.blockstun - (moveTotalFrames(move) - move.startup - move.active));
     // A block breaks the attacker's combo: the next landed hit starts a
     // fresh combo at full damage (J4 finding 1).
-    attacker.combo = 0;
-    attacker.comboDamage = 0;
-    attacker.comboMoves = [];
+    clearCombo(match, attacker);
     emitEvent(match, 'block', {
       attacker: aSlot, defender: dSlot, moveId: move.id,
       damage: chip, x: defender.x, y: defender.y - 90,
@@ -599,7 +612,8 @@ export function resolveHitEvent(match, attacker, defender, move, opts = {}) {
     setFighterState(defender, 'launched');
     defender.vy = LAUNCH_VY;
     defender.onGround = false;
-    defender.juggleCount = 1;
+    // The grounded launcher does not consume an additional airborne hit.
+    defender.juggleCount = 0;
     defender._stun = move.hitstun;
   } else if (defender.state === 'launched') {
     defender.juggleCount += 1;
@@ -738,25 +752,34 @@ export function updateProjectiles(match) {
 
 
 /** Push fighters apart when their bodies overlap on the ground. */
+/** Separate grounded bodies while keeping the pair inside the stage. */
 export function resolveBodyCollision(match) {
   const a = match.p1;
   const b = match.p2;
   if (!a.onGround || !b.onGround) return;
   const minGap = BODY_HALF_WIDTH * 2;
-  const gap = b.x - a.x;
-  if (Math.abs(gap) >= minGap) return;
-  const push = (minGap - Math.abs(gap)) / 2;
-  const dir = gap >= 0 ? 1 : -1;
-  a.x = clamp(a.x - dir * push, FLOOR_MARGIN, CANVAS_W - FLOOR_MARGIN);
-  b.x = clamp(b.x + dir * push, FLOOR_MARGIN, CANVAS_W - FLOOR_MARGIN);
+  const aIsLeft = a.x <= b.x;
+  const left = aIsLeft ? a : b;
+  const right = aIsLeft ? b : a;
+  if (right.x - left.x >= minGap) return;
+  const midpoint = (left.x + right.x) / 2;
+  // Constrain the separated pair together. At a wall, the fighter with
+  // available space receives all remaining separation.
+  const leftX = clamp(
+    midpoint - minGap / 2,
+    FLOOR_MARGIN,
+    CANVAS_W - FLOOR_MARGIN - minGap,
+  );
+  left.x = leftX;
+  right.x = leftX + minGap;
 }
 
 /**
- * One fighter's decision + action for this tick. Reads held directions and
- * pressed edges from `input`, writes movement, starts moves, advances the
- * active move's frame clock and queues impacts in match.pendingImpacts.
- * Impacts are resolved by stepMatch after both fighters have moved, so
- * simultaneous hits (trades) resolve in a fixed order: p1 first.
+ * One fighter's decision + action for this tick.
+ *
+ * Reads held directions and pressed edges, updates movement, starts moves,
+ * and advances the move clock. Melee contact collection belongs to
+ * stepMatch, after BOTH fighters have completed this preparation phase.
  */
 export function prepareFighterTick(match, fighter, foe, input) {
   const raw = input ?? {};
@@ -776,263 +799,255 @@ export function prepareFighterTick(match, fighter, foe, input) {
     (fighter.facing === 1 && fighter._holdLeft) ||
     (fighter.facing === -1 && fighter._holdRight);
 
-  const blockingNow = fighter._holdingAway || fighter._holdDown;
+  try {
+    fighter.stateFrame += 1;
+    fighter.jumpBuffer = Math.max(0, (fighter.jumpBuffer ?? 0) - 1);
 
-  if (blockingNow && !fighter._wasBlocking) fighter.guardTimer = 0;
-  fighter.guardTimer = blockingNow ? fighter.guardTimer + 1 : 99;
-  fighter._wasBlocking = blockingNow;
+    if (fighter.counterFrames > 0) fighter.counterFrames -= 1;
 
-  fighter.stateFrame += 1;
-  fighter.jumpBuffer = Math.max(0, (fighter.jumpBuffer ?? 0) - 1);
+    if (fighter.state === 'hit' || fighter.state === 'blockstun') {
+      fighter._stun = (fighter._stun ?? 0) - 1;
 
-  if (fighter.counterFrames > 0) fighter.counterFrames -= 1;
+      if (fighter._stun <= 0) {
+        setFighterState(fighter, 'idle');
+        clearCombo(match, fighter);
+        clearCombo(match, foe);
+      }
 
-  if (fighter.state === 'hit' || fighter.state === 'blockstun') {
-    fighter._stun = (fighter._stun ?? 0) - 1;
-
-    if (fighter._stun <= 0) {
-      setFighterState(fighter, 'idle');
-      clearCombo(fighter);
-      clearCombo(foe);
+      return;
     }
 
-    return;
-  }
+    if (fighter.state === 'down') {
+      fighter._stun = (fighter._stun ?? 0) - 1;
 
-  if (fighter.state === 'down') {
-    fighter._stun = (fighter._stun ?? 0) - 1;
+      if (fighter._stun <= 0) {
+        setFighterState(fighter, 'idle');
+        clearCombo(match, foe);
+      }
 
-    if (fighter._stun <= 0) {
-      setFighterState(fighter, 'idle');
-      clearCombo(foe);
+      return;
     }
 
-    return;
-  }
+    if (fighter.state === 'launched') {
+      fighter._stun = (fighter._stun ?? 0) - 1;
+      return;
+    }
 
-  if (fighter.state === 'launched') {
-    fighter._stun = (fighter._stun ?? 0) - 1;
-    return;
-  }
+    if (fighter.state === 'ko' || fighter.state === 'win') return;
 
-  if (fighter.state === 'ko' || fighter.state === 'win') return;
-
-  if (
-    fighter.state === 'jump' &&
-    !fighter.onGround &&
-    fighter.vy < 0 &&
-    raw.up !== true &&
-    !fighter._jumpCut
-  ) {
-    fighter.vy *= 0.5;
-    fighter._jumpCut = true;
-  }
-
-  const requested = fighter.buffer
-    ? moveForCommand(fighter, fighter.buffer.input)
-    : null;
-
-  if (fighter.currentMove) {
-    const activeMove = fighter.currentMove;
-    const confirmed =
-      fighter._confirmedInstance === fighter.moveInstance;
-
-    // Confirmed launchers can jump-cancel into the authored air routes.
     if (
-      confirmed &&
-      activeMove.launches &&
+      fighter.state === 'jump' &&
+      !fighter.onGround &&
+      fighter.vy < 0 &&
+      raw.up !== true &&
+      !fighter._jumpCut
+    ) {
+      fighter.vy *= 0.5;
+      fighter._jumpCut = true;
+    }
+
+    const requested = fighter.buffer
+      ? moveForCommand(fighter, fighter.buffer.input)
+      : null;
+
+    if (fighter.currentMove) {
+      const activeMove = fighter.currentMove;
+      const confirmed =
+        fighter._confirmedInstance === fighter.moveInstance;
+
+      // Confirmed launchers can jump-cancel into the authored air routes.
+      if (
+        confirmed &&
+        activeMove.launches &&
+        fighter.onGround &&
+        (raw.up === true || raw.upPressed === true)
+      ) {
+        beginJump(match, fighter);
+        return;
+      }
+
+      // input.js recognizes chords up to four polls apart. Upgrade the
+      // initial normal before its first active frame instead of losing
+      // the second button to the busy-move return.
+      const chordUpgrade =
+        requested &&
+        fighter.onGround &&
+        fighter.moveFrame < activeMove.startup &&
+        fighter.moveFrame <= 4 &&
+        (
+          (
+            requested.kind === 'super' &&
+            activeMove.kind !== 'throw' &&
+            ['light', 'heavy'].includes(activeMove.button)
+          ) ||
+          (
+            requested.kind === 'throw' &&
+            activeMove.kind !== 'super' &&
+            activeMove.kind !== 'throw' &&
+            ['light', 'special'].includes(activeMove.button)
+          )
+        );
+
+      const confirmedCancel =
+        requested &&
+        confirmed &&
+        activeMove.kind !== 'throw' &&
+        activeMove.kind !== 'super' &&
+        requested.kind !== 'throw' &&
+        cancelTier(requested) > cancelTier(activeMove);
+
+      if (chordUpgrade || confirmedCancel) {
+        fighter.buffer = null;
+        startMove(match, fighter, requested);
+        return;
+      }
+
+      fighter.moveFrame += 1;
+      const move = fighter.currentMove;
+
+      if (move.kind === 'dash') {
+        const active =
+          fighter.moveFrame >= move.startup &&
+          fighter.moveFrame < move.startup + move.active;
+
+        fighter.vx = active ? fighter.facing * DASH_SPEED : 0;
+
+        if (fighter.onGround && active) {
+          fighter.x = clamp(
+            fighter.x + fighter.vx,
+            FLOOR_MARGIN,
+            CANVAS_W - FLOOR_MARGIN,
+          );
+        }
+      }
+
+      if (
+        move.kind === 'projectile' &&
+        fighter.moveFrame === move.startup
+      ) {
+        spawnProjectile(match, fighter);
+      }
+
+      // Do not sample the foe's hurtbox here. The other fighter may not
+      // have moved or selected its stance yet. stepMatch gathers contacts
+      // from a common post-preparation snapshot.
+
+      if (move.dive && !fighter.onGround) {
+        fighter.vy = Math.min(fighter.vy + 0.4, 7);
+      }
+
+      if (fighter.moveFrame >= moveTotalFrames(move)) {
+        finishMove(match, fighter);
+      }
+
+      return;
+    }
+
+    if (
       fighter.onGround &&
-      (raw.up === true || raw.upPressed === true)
+      (raw.up === true || raw.upPressed === true) &&
+      fighter.jumpBuffer <= 0
     ) {
       beginJump(match, fighter);
       return;
     }
 
-    // input.js recognizes chords up to four polls apart. Upgrade the
-    // initial normal before its first active frame instead of losing
-    // the second button to the busy-move return.
-    const chordUpgrade =
-      requested &&
+    if (
       fighter.onGround &&
-      fighter.moveFrame < activeMove.startup &&
-      fighter.moveFrame <= 4 &&
-      (
-        (
-          requested.kind === 'super' &&
-          activeMove.kind !== 'throw' &&
-          ['light', 'heavy'].includes(activeMove.button)
-        ) ||
-        (
-          requested.kind === 'throw' &&
-          activeMove.kind !== 'super' &&
-          activeMove.kind !== 'throw' &&
-          ['light', 'special'].includes(activeMove.button)
-        )
-      );
-
-    const confirmedCancel =
-      requested &&
-      confirmed &&
-      activeMove.kind !== 'throw' &&
-      activeMove.kind !== 'super' &&
-      requested.kind !== 'throw' &&
-      cancelTier(requested) > cancelTier(activeMove);
-
-    if (chordUpgrade || confirmedCancel) {
-      fighter.buffer = null;
-      startMove(match, fighter, requested);
+      (raw.dashLeft === true || raw.dashRight === true)
+    ) {
+      fighter.dashDir = raw.dashLeft === true ? -1 : 1;
+      fighter.dashTime = DASH_FRAMES;
+      fighter.vx = fighter.dashDir * DASH_SPEED;
+      setFighterState(fighter, 'walk');
       return;
     }
 
-    fighter.moveFrame += 1;
-    const move = fighter.currentMove;
-
-    if (move.kind === 'dash') {
-      const active =
-        fighter.moveFrame >= move.startup &&
-        fighter.moveFrame < move.startup + move.active;
-
-      fighter.vx = active ? fighter.facing * DASH_SPEED : 0;
-
-      if (fighter.onGround && active) {
-        fighter.x = clamp(
-          fighter.x + fighter.vx,
-          FLOOR_MARGIN,
-          CANVAS_W - FLOOR_MARGIN,
-        );
-      }
-    }
-
-    if (
-      move.kind === 'projectile' &&
-      fighter.moveFrame === move.startup
-    ) {
-      spawnProjectile(match, fighter);
-    }
-
-    const hb = hitboxFor(fighter);
-
-    if (move.kind === 'super' && move.hitFrames) {
-      const relativeFrame = fighter.moveFrame - move.startup;
-      const hitIndex = move.hitFrames.indexOf(relativeFrame);
-
-      if (
-        hitIndex >= 0 &&
-        hb &&
-        rectanglesOverlap(hb, hurtboxFor(foe))
-      ) {
-        match.pendingImpacts.push({
-          attacker: fighter,
-          defender: foe,
-          move,
-          hitIndex,
-        });
-      }
-    } else if (hb && rectanglesOverlap(hb, hurtboxFor(foe))) {
-      match.pendingImpacts.push({
-        attacker: fighter,
-        defender: foe,
-        move,
-        hitIndex: 0,
-      });
-    }
-
-    if (move.dive && !fighter.onGround) {
-      fighter.vy = Math.min(fighter.vy + 0.4, 7);
-    }
-
-    if (fighter.moveFrame >= moveTotalFrames(move)) {
-      finishMove(match, fighter);
-    }
-
-    return;
-  }
-
-  if (
-    fighter.onGround &&
-    (raw.up === true || raw.upPressed === true) &&
-    fighter.jumpBuffer <= 0
-  ) {
-    beginJump(match, fighter);
-    return;
-  }
-
-  if (
-    fighter.onGround &&
-    (raw.dashLeft === true || raw.dashRight === true)
-  ) {
-    fighter.dashDir = raw.dashLeft === true ? -1 : 1;
-    fighter.dashTime = DASH_FRAMES;
-    fighter.vx = fighter.dashDir * DASH_SPEED;
-    setFighterState(fighter, 'walk');
-    return;
-  }
-
-  if (fighter.dashTime > 0) {
-    fighter.dashTime -= 1;
-    fighter.vx = fighter.dashDir * DASH_SPEED;
-    fighter.x = clamp(
-      fighter.x + fighter.vx,
-      FLOOR_MARGIN,
-      CANVAS_W - FLOOR_MARGIN,
-    );
-
-    if (fighter.dashTime <= 0) fighter.vx = 0;
-    return;
-  }
-
-  if (fighter.onGround && raw.down === true) {
-    if (fighter.state !== 'crouch') {
-      setFighterState(fighter, 'crouch');
-    }
-
-    fighter.blocking = true;
-    fighter.vx = 0;
-
-    if (requested && canAct(fighter)) {
-      fighter.buffer = null;
-      startMove(match, fighter, requested);
-    }
-
-    return;
-  }
-
-  fighter.blocking = fighter._holdingAway;
-  const def = FIGHTERS[fighter.id];
-
-  if (raw.left === true || raw.right === true) {
-    const direction = raw.left === true ? -1 : 1;
-    fighter.vx =
-      direction * def.walkSpeed * (fighter.onGround ? 1 : 0.7);
-
-    if (fighter.onGround) {
+    if (fighter.dashTime > 0) {
+      fighter.dashTime -= 1;
+      fighter.vx = fighter.dashDir * DASH_SPEED;
       fighter.x = clamp(
         fighter.x + fighter.vx,
         FLOOR_MARGIN,
         CANVAS_W - FLOOR_MARGIN,
       );
 
-      if (fighter.state !== 'walk') {
-        setFighterState(fighter, 'walk');
+      if (fighter.dashTime <= 0) fighter.vx = 0;
+      return;
+    }
+
+    if (fighter.onGround && raw.down === true) {
+      if (fighter.state !== 'crouch') {
+        setFighterState(fighter, 'crouch');
+      }
+
+      fighter.blocking = true;
+      fighter.vx = 0;
+
+      if (requested && canAct(fighter)) {
+        fighter.buffer = null;
+        startMove(match, fighter, requested);
+      }
+
+      return;
+    }
+
+    fighter.blocking = fighter._holdingAway;
+    const def = FIGHTERS[fighter.id];
+
+    if (raw.left === true || raw.right === true) {
+      const direction = raw.left === true ? -1 : 1;
+      fighter.vx =
+        direction * def.walkSpeed * (fighter.onGround ? 1 : 0.7);
+
+      if (fighter.onGround) {
+        fighter.x = clamp(
+          fighter.x + fighter.vx,
+          FLOOR_MARGIN,
+          CANVAS_W - FLOOR_MARGIN,
+        );
+
+        if (fighter.state !== 'walk') {
+          setFighterState(fighter, 'walk');
+        }
+      }
+    } else {
+      fighter.vx = 0;
+
+      if (
+        fighter.onGround &&
+        fighter.state !== 'jump' &&
+        fighter.state !== 'idle'
+      ) {
+        setFighterState(fighter, 'idle');
       }
     }
-  } else {
-    fighter.vx = 0;
 
-    if (
-      fighter.onGround &&
-      fighter.state !== 'jump' &&
-      fighter.state !== 'idle'
-    ) {
-      setFighterState(fighter, 'idle');
+    if (fighter.onGround) fighter.facing = towardFoe;
+
+    if (requested && canAct(fighter)) {
+      fighter.buffer = null;
+      startMove(match, fighter, requested);
     }
-  }
+  } finally {
+    // Use the same final facing that isBlocking reads during impacts.
+    // Every preparation path, including early returns, updates once.
+    fighter._holdingAway =
+      (fighter.facing === 1 && fighter._holdLeft) ||
+      (fighter.facing === -1 && fighter._holdRight);
 
-  if (fighter.onGround) fighter.facing = towardFoe;
+    const blockingNow = fighter._holdingAway || fighter._holdDown;
 
-  if (requested && canAct(fighter)) {
-    fighter.buffer = null;
-    startMove(match, fighter, requested);
+    // Store elapsed frames since guard began: 0 on its starting tick.
+    // An impact six ticks later therefore sees guardTimer === 6.
+    if (!blockingNow) {
+      fighter.guardTimer = 99;
+    } else if (!fighter._wasBlocking) {
+      fighter.guardTimer = 0;
+    } else {
+      fighter.guardTimer += 1;
+    }
+    fighter._wasBlocking = blockingNow;
   }
 }
 
@@ -1178,14 +1193,34 @@ export function trainingDummyInput(match, suppliedInput = {}) {
   return {};
 }
 
-/** Start sudden death: both fighters at 1 HP, 15 seconds, first hit wins. */
+/** Start sudden death with fresh combat state and preserved combo results. */
 export function startSuddenDeath(match) {
+  // The reset must clear live combat state, but progression still needs
+  // any combo completed by the trade that caused this transition.
+  const endedCombos = [];
+
+  for (const slot of ['p1', 'p2']) {
+    const fighter = match[slot];
+
+    if (fighter.combo > 0) {
+      endedCombos.push({
+        attacker: slot,
+        comboMoves: [...fighter.comboMoves],
+        comboDamage: fighter.comboDamage,
+      });
+    }
+  }
+
   match.suddenDeath = true;
-  match.p1.hp = 1;
-  match.p2.hp = 1;
-  match.timer = TIMER_SUDDEN_DEATH * TICK_HZ;
-  match.phase = 'intro';
-  match.phaseFrame = 0;
+
+  // Preserve wins, palettes and meter; reset fighters to 1 HP and clear
+  // moves, stun, projectiles, hitstop and freeze.
+  resetRound(match);
+
+  for (const combo of endedCombos) {
+    emitEvent(match, 'combo-end', combo);
+  }
+
   emitEvent(match, 'sudden-death', { x: CANVAS_W / 2, y: 300 });
 }
 
@@ -1399,6 +1434,36 @@ export function stepMatch(match, input1 = {}, input2 = null) {
 
   prepareFighterTick(match, match.p1, match.p2, raw1);
   prepareFighterTick(match, match.p2, match.p1, in2);
+
+  // Collect BOTH sides from the same post-preparation snapshot.
+  // Do not resolve inside this loop: the first impact may interrupt the
+  // other fighter, but an already-eligible simultaneous trade must remain.
+  for (const [attacker, defender] of [
+    [match.p1, match.p2],
+    [match.p2, match.p1],
+  ]) {
+    const move = attacker.currentMove;
+    const hb = hitboxFor(attacker);
+
+    if (!move || !hb) continue;
+
+    let hitIndex = 0;
+
+    if (move.kind === 'super' && move.hitFrames) {
+      const relativeFrame = attacker.moveFrame - move.startup;
+      hitIndex = move.hitFrames.indexOf(relativeFrame);
+      if (hitIndex < 0) continue;
+    }
+
+    if (!rectanglesOverlap(hb, hurtboxFor(defender))) continue;
+
+    match.pendingImpacts.push({
+      attacker,
+      defender,
+      move,
+      hitIndex,
+    });
+  }
 
   for (const impact of match.pendingImpacts) {
     const result = resolveHitEvent(

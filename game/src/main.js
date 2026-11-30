@@ -6,7 +6,7 @@
 
 import { CANVAS_W, CANVAS_H } from './config.js';
 import { LADDER, TRIALS } from './fighters.js';
-import { createMatch, stepMatch, resetMatch } from './engine.js';
+import { createMatch, stepMatch, resetMatch, resetRound } from './engine.js';
 import { drawFrame } from './render.js';
 import {
   createUI, menuUp, menuDown, menuSelect, setScreen, updateUI,
@@ -40,7 +40,7 @@ function addDust(fx, x, y) {
   fx.dust.push({ x, y, life: 22, maxLife: 22, scale: 1 });
 }
 
-/** Map match events to particles + sounds for one tick. */
+/** Map match events to particles, sounds and completed-combo awards. */
 function handleEvents(game, match) {
   const { fx, audio } = game;
   for (const e of match.events) {
@@ -96,6 +96,24 @@ function handleEvents(game, match) {
         break;
       case 'matchEnd':
         playSound(audio, 'win');
+        break;
+      case 'combo-end':
+        if (
+          match.mode === 'training' &&
+          e.attacker === 'p1'
+        ) {
+          checkTrials(
+            game,
+            e.comboMoves,
+            e.comboDamage,
+          );
+
+          // The event contains the final combo, including the last hit.
+          // Discard any older snapshot so update() cannot evaluate an
+          // incomplete prefix after the round reset.
+          game.trialSnapshot = [];
+          game.trialDamage = 0;
+        }
         break;
       default:
         break;
@@ -385,7 +403,7 @@ function update(game) {
       setScreen(ui, ui.prevScreen);
     }
     if (menu.reset && ui.prevScreen === 'training' && match) {
-      resetMatch(match);
+      resetRound(match);
       setScreen(ui, 'training');
     }
     return;
@@ -526,7 +544,9 @@ export function renderShot(canvas, shotName) {
 
 // Exported for engine tests (tools/test-engine.mjs) — lets the suite drive
 // finishFight/checkTrials without a DOM.
-export { checkTrials, finishFight };
+// Exported for engine tests (update drives the pause screen; checkTrials
+// and finishFight drive dojo progression without a DOM).
+export { checkTrials, finishFight, update };
 
 // Auto-boot when loaded as a module in a page with a #game canvas.
 if (typeof document !== 'undefined') {
