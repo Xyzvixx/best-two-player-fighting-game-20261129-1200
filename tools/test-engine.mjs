@@ -3,11 +3,13 @@
 // Exit 0 = all pass, exit 1 = any failure. Every check is an assertion
 // against the real engine (createMatch / stepMatch / runSim).
 
-import { createMatch, stepMatch, runSim, serializeState, isBlocking, aiInput, resolveHitEvent } from '../game/src/engine.js';
+import { createMatch, stepMatch, runSim, serializeState, isBlocking, aiInput, resolveHitEvent, startMove, spawnProjectile, resetMatch, resetRound, prepareFighterTick } from '../game/src/engine.js';
 import { FIGHTERS, LADDER, TRIALS } from '../game/src/fighters.js';
-import { MAX_HP, MAX_METER, GROUND_Y, damageAtCombo } from '../game/src/config.js';
+import { MAX_HP, MAX_METER, GROUND_Y, damageAtCombo, MOVE_DEFS } from '../game/src/config.js';
 import { collapseComboMoves, loadSave, saveSave, defaultSave } from '../game/src/progression.js';
-import { finishFight } from '../game/src/main.js';
+import { finishFight, checkTrials, update } from '../game/src/main.js';
+import { createInput } from '../game/src/input.js';
+import { createUI } from '../game/src/ui.js';
 import { poseFor } from '../game/src/render.js';
 
 let passed = 0;
@@ -64,11 +66,15 @@ check(
 }
 
 // 4. Blocking negates a strike to chip damage (10% = 4 on a jab).
+// The guard starts one tick BEFORE the jab, so it is 7 frames old at
+// impact — outside the 6-frame counter window (see test 47 for the
+// boundary: a guard begun on the jab tick itself counters).
 {
   const m = createMatch({ mode: 'versus', seed: 7 });
   introDone(m);
   for (let i = 0; i < 56; i += 1) stepMatch(m, { right: true }, {});
   const hpBefore = m.p2.hp;
+  stepMatch(m, {}, { down: true });
   stepMatch(m, { lightPressed: true, light: true }, { down: true });
   for (let i = 0; i < 10; i += 1) stepMatch(m, { right: true }, { down: true });
   check('block chips 4', m.p2.hp === hpBefore - 4, `hp ${hpBefore} -> ${m.p2.hp}`);
@@ -220,6 +226,9 @@ check(
   for (let i = 0; i < 25; i += 1) stepMatch(m, {}, {});
   for (let i = 0; i < 10; i += 1) stepMatch(m, { right: true }, {});
   // P2 holds away the whole jab so the block registers on active frames.
+  // The guard starts one tick BEFORE the jab (holding down, no movement),
+  // so it is 7 frames old at impact — outside the counter window.
+  stepMatch(m, {}, { down: true });
   stepMatch(m, { lightPressed: true, light: true }, { right: true });
   for (let i = 0; i < 12; i += 1) stepMatch(m, {}, { right: true });
   check('blocked jab deals chip only', m.p2.hp === 960 - 4, `p2 hp=${m.p2.hp}`);
@@ -694,6 +703,426 @@ check(
   const idlePose = poseFor({ ...down, state: 'idle' }, 0);
   check('knockdown pose differs from standing',
     idlePose.head[1] < GROUND_Y - 100, `idle head y=${idlePose.head[1]}`);
+}
+
+// 38-40. J2r5 fix: melee collision is collected from ONE post-preparation
+// snapshot, so P1 and P2 attacks resolve at the same simulation instant.
+function setupSnapshotHit(attackingSlot, defenderX = 588) {
+  const match = createMatch({
+    mode: 'versus',
+    p1Id: 'raka',
+    p2Id: 'raka',
+  });
+  match.phase = 'fight';
+  match.p1.x = 470;
+  match.p2.x = defenderX;
+  const attacker = match[attackingSlot];
+  const move = FIGHTERS.raka.moves.lightStand;
+  startMove(match, attacker, move);
+  // prepareFighterTick increments once, reaching the LAST active frame.
+  attacker.moveFrame = move.startup + move.active - 2;
+  return match;
+}
+
+// 38. P2 walks into P1's reach on P1's last active frame: the hit lands.
+{
+  const m = setupSnapshotHit('p1');
+  stepMatch(m, {}, { left: true });
+  check('snapshot: P2 walking into P1 last active frame is hit',
+    m.p2.hp === MAX_HP - 40, `p2 hp=${m.p2.hp}`);
+}
+
+// 39. Mirrored case must produce the same result (slot symmetry).
+{
+  const m = setupSnapshotHit('p2');
+  stepMatch(m, { right: true }, {});
+  check('snapshot: P1 walking into P2 last active frame is hit (mirrored)',
+    m.p1.hp === MAX_HP - 40, `p1 hp=${m.p1.hp}`);
+}
+
+// 40. P2 dashes OUT of P1's reach before the common snapshot: no stale hit.
+{
+  const m = setupSnapshotHit('p1', 587);
+  m.p2.state = 'walk';
+  m.p2.dashTime = 1;
+  m.p2.dashDir = 1;
+  stepMatch(m, {}, {});
+  check('snapshot: P2 dashing out of reach takes no stale hit',
+    m.p2.hp === MAX_HP, `p2 hp=${m.p2.hp}`);
+}
+
+// 41. J2r5 fix: sudden death must not carry stale combat state (timeout path).
+{
+  const m = createMatch({ mode: 'versus', p1Id: 'raka', p2Id: 'raka', seed: 7 });
+  introDone(m);
+  m.p1.hp = 500;
+  m.p2.hp = 500;
+  m.timer = 1;
+  // Stale combat state live at the timeout: P1 mid-light, P2 mid-projectile
+  // with a projectile in flight and stuck in hit stun.
+  startMove(m, m.p1, FIGHTERS.raka.moves.lightStand);
+  m.p1.moveFrame = FIGHTERS.raka.moves.lightStand.startup;
+  startMove(m, m.p2, FIGHTERS.raka.moves.specialStand);
+  spawnProjectile(m, m.p2);
+  m.p2.state = 'hit';
+  m.p2._stun = 30;
+  m.p1.meter = 150;
+  m.p1.roundsWon = 1;
+  m.p1.palette = 2;
+  check('sudden death setup: projectile in flight',
+    m.projectiles.length === 1, `n=${m.projectiles.length}`);
+  stepMatch(m, {}, {});
+  check('sudden death: flag set + intro',
+    m.suddenDeath === true && m.phase === 'intro',
+    `sudden=${m.suddenDeath} phase=${m.phase}`);
+  check('sudden death: both fighters at 1 HP',
+    m.p1.hp === 1 && m.p2.hp === 1, `hp=${m.p1.hp}/${m.p2.hp}`);
+  check('sudden death: no stale active move',
+    m.p1.currentMove === null && m.p2.currentMove === null);
+  check('sudden death: fighters idle at spawn',
+    m.p1.state === 'idle' && m.p2.state === 'idle' &&
+    m.p1.x === 470 && m.p2.x === 810,
+    `states=${m.p1.state}/${m.p2.state} x=${m.p1.x}/${m.p2.x}`);
+  check('sudden death: projectiles cleared',
+    m.projectiles.length === 0, `n=${m.projectiles.length}`);
+  check('sudden death: 15 s timer', m.timer === 15 * 60, `timer=${m.timer}`);
+  check('sudden death: round wins, meter, palette kept',
+    m.p1.roundsWon === 1 && m.p1.meter === 150 && m.p1.palette === 2,
+    `won=${m.p1.roundsWon} meter=${m.p1.meter} pal=${m.p1.palette}`);
+  // Step through the 45-frame intro + one fight tick: nobody takes a hit.
+  for (let i = 0; i < 46; i += 1) stepMatch(m, {}, {});
+  check('sudden death: no stale hit decides first-hit-wins',
+    m.p1.hp === 1 && m.p2.hp === 1, `hp=${m.p1.hp}/${m.p2.hp}`);
+}
+
+// 42. J2r5 fix: mutual KO (not sudden death yet) also starts sudden death fresh.
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  for (let i = 0; i < 56; i += 1) stepMatch(m, { right: true }, {});
+  m.p1.hp = 10;
+  m.p2.hp = 10;
+  // Same-tick trade (test 20 pattern): Raka's jab starts 1f slower, so P2
+  // (Kirana, 5f) presses 1 tick later — both go active on the same tick.
+  stepMatch(m, { lightPressed: true, light: true }, {});
+  stepMatch(m, {}, { lightPressed: true, light: true });
+  for (let i = 0; i < 30; i += 1) stepMatch(m, {}, {});
+  check('mutual KO starts sudden death', m.suddenDeath === true,
+    `sudden=${m.suddenDeath}`);
+  check('mutual KO sudden death: both at 1 HP',
+    m.p1.hp === 1 && m.p2.hp === 1, `hp=${m.p1.hp}/${m.p2.hp}`);
+  check('mutual KO sudden death: no stale moves',
+    m.p1.currentMove === null && m.p2.currentMove === null);
+  check('mutual KO sudden death: fighters at spawn',
+    m.p1.x === 470 && m.p2.x === 810, `x=${m.p1.x}/${m.p2.x}`);
+}
+
+// 43. J2r6 fix D1: mutual KO emits the completed combos as 'combo-end'
+// events before the sudden-death reset erases them (J2's exact trace:
+// Raka 35 HP, Kirana 40 HP, 60 px apart, standing lights active together).
+{
+  const m = createMatch({ mode: 'training', seed: 7 });
+  introDone(m);
+  m.p1.x = 470;
+  m.p2.x = 530;
+  m.p1.hp = 35;
+  m.p2.hp = 40;
+  const p1Move = FIGHTERS.raka.moves.lightStand;
+  const p2Move = FIGHTERS.kirana.moves.lightStand;
+  startMove(m, m.p1, p1Move);
+  startMove(m, m.p2, p2Move);
+  m.p1.moveFrame = p1Move.startup + p1Move.active - 2;
+  m.p2.moveFrame = p2Move.startup + p2Move.active - 2;
+  stepMatch(m, {}, {});
+  check('mutual KO starts sudden death', m.suddenDeath === true,
+    `sudden=${m.suddenDeath}`);
+  check('mutual KO sudden death: both at 1 HP',
+    m.p1.hp === 1 && m.p2.hp === 1, `hp=${m.p1.hp}/${m.p2.hp}`);
+  const ends = m.events.filter((e) => e.type === 'combo-end');
+  const p1End = ends.find((e) => e.attacker === 'p1');
+  const p2End = ends.find((e) => e.attacker === 'p2');
+  check('mutual KO emits P1 combo-end with the completed combo',
+    p1End !== undefined && p1End.comboMoves.join(',') === 'lightStand' &&
+    p1End.comboDamage === 40,
+    `p1=${JSON.stringify(p1End)}`);
+  check('mutual KO emits P2 combo-end with the completed combo',
+    p2End !== undefined && p2End.comboMoves.join(',') === 'lightStand' &&
+    p2End.comboDamage === 35,
+    `p2=${JSON.stringify(p2End)}`);
+}
+
+// 44. J2r6 fix D1: the emitted payload awards raka-01 via checkTrials.
+// (Resets the in-memory profile first: test 34 set the sticky
+// storageUnavailable flag, so loadSave returns the in-memory profile;
+// persistence to storage is already proven by test 33.)
+{
+  saveSave(defaultSave());
+  const game = {
+    match: { p1: { id: 'raka' } },
+    save: loadSave(),
+    fx: { announcements: [] },
+    ui: {},
+  };
+  const awarded = checkTrials(game, ['lightStand'], 40);
+  check('combo-end payload awards raka-01',
+    awarded.some((t) => t.id === 'raka-01'),
+    `awarded=${JSON.stringify(awarded.map((t) => t.id))}`);
+  check('combo-end payload records the trial in the save',
+    game.save.trialsPassed.includes('raka-01'),
+    `trials=${JSON.stringify(game.save.trialsPassed)}`);
+  // Negative: damage below the 40 target awards nothing (fresh profile).
+  saveSave(defaultSave());
+  const game2 = {
+    match: { p1: { id: 'raka' } },
+    save: loadSave(),
+    fx: { announcements: [] },
+    ui: {},
+  };
+  const awarded2 = checkTrials(game2, ['lightStand'], 39);
+  check('combo-end payload below target awards nothing',
+    awarded2.length === 0, `awarded=${JSON.stringify(awarded2.map((t) => t.id))}`);
+}
+
+// 45. J2r6 fix D2: a fighter against the left wall keeps its place and the
+// pair is separated to exactly the 52 px minimum (J2's example: 32 / 79.4).
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  m.p1.x = 32;
+  m.p2.x = 84;
+  stepMatch(m, {}, { left: true });
+  check('wall: left-wall fighter keeps its place, gap restored to 52',
+    m.p1.x === 32 && m.p2.x === 84, `x=${m.p1.x}/${m.p2.x}`);
+  check('wall: final gap is exactly the minimum',
+    m.p2.x - m.p1.x === 52, `gap=${m.p2.x - m.p1.x}`);
+}
+
+// 46. J2r6 fix D2, mirrored: either player at either wall gets the same gap.
+{
+  // P2 against the left wall, P1 walks into it.
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  m.p2.x = 32;
+  m.p1.x = 84;
+  stepMatch(m, { left: true }, {});
+  check('wall (mirrored): gap restored to 52 with P2 at the wall',
+    m.p2.x === 32 && m.p1.x === 84, `x=${m.p1.x}/${m.p2.x}`);
+  // P1 against the right wall, P2 walks into it.
+  const n = createMatch({ mode: 'versus', seed: 7 });
+  introDone(n);
+  n.p1.x = 1248;
+  n.p2.x = 1196;
+  stepMatch(n, {}, { right: true });
+  check('wall (right): gap restored to 52 with P1 at the wall',
+    n.p1.x === 1248 && n.p2.x === 1196, `x=${n.p1.x}/${n.p2.x}`);
+}
+
+// 47. J2r7 fix N1: a guard begun exactly 6 frames before impact counters.
+// Raka lightStand is active at moveFrame 6-8, so the impact lands on the
+// tick 6 after the jab starts. P2 starts holding down on that same tick:
+// guardTimer 0,1,2,3,4,5,6 -> 6 <= COUNTER_WINDOW -> Tangkis Balik (60).
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  for (let i = 0; i < 56; i += 1) stepMatch(m, { right: true }, {});
+  const hpBefore = m.p1.hp;
+  stepMatch(m, { lightPressed: true, light: true }, { down: true });
+  for (let i = 0; i < 6; i += 1) stepMatch(m, {}, { down: true });
+  const reflected = hpBefore - m.p1.hp;
+  check('counter at exactly 6 frames reflects 60',
+    reflected === 60, `reflected=${reflected}`);
+  check('counter at exactly 6 frames leaves defender unharmed',
+    m.p2.hp === MAX_HP, `p2 hp=${m.p2.hp}`);
+}
+
+// 48. J2r7 fix N1, boundary the other way: a guard begun 7 frames before
+// impact is an ordinary block (chip 4), not a counter.
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  for (let i = 0; i < 56; i += 1) stepMatch(m, { right: true }, {});
+  const hpBefore = m.p2.hp;
+  stepMatch(m, {}, { down: true }); // guard starts one tick before the jab
+  stepMatch(m, { lightPressed: true, light: true }, { down: true });
+  for (let i = 0; i < 6; i += 1) stepMatch(m, {}, { down: true });
+  check('guard at 7 frames blocks for chip 4, no reflect',
+    m.p2.hp === hpBefore - 4 && m.p1.hp === MAX_HP,
+    `p2 hp=${m.p2.hp} p1 hp=${m.p1.hp}`);
+}
+
+// 49. J2r7 fix N2: the grounded launcher does not consume an additional
+// airborne hit — three additional juggle hits land, the fourth is rejected.
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  const launcher = MOVE_DEFS.heavyCrouch;
+  const jab = MOVE_DEFS.lightStand;
+  const r0 = resolveHitEvent(m, m.p1, m.p2, launcher);
+  check('launcher hits and launches',
+    r0 === 'hit' && m.p2.state === 'launched', `r=${r0} state=${m.p2.state}`);
+  check('launcher leaves juggleCount 0',
+    m.p2.juggleCount === 0, `juggleCount=${m.p2.juggleCount}`);
+  const results = [];
+  for (let i = 0; i < 4; i += 1) {
+    m.p1.moveInstance += 1; // fresh move instance per hit (hitBy dedup)
+    results.push(resolveHitEvent(m, m.p1, m.p2, jab));
+  }
+  check('three additional juggle hits land',
+    results[0] === 'hit' && results[1] === 'hit' && results[2] === 'hit',
+    `results=${JSON.stringify(results)}`);
+  check('fourth additional juggle hit rejected',
+    results[3] === 'none', `r4=${results[3]}`);
+  check('juggleCount caps at 3',
+    m.p2.juggleCount === 3, `juggleCount=${m.p2.juggleCount}`);
+}
+
+// 50. J2r7 fix N3: resetMatch zeroes both meters; resetRound still keeps them.
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  introDone(m);
+  m.p1.meter = 230;
+  m.p2.meter = 160;
+  m.p1.roundsWon = 1;
+  m.round = 2;
+  resetMatch(m);
+  check('rematch zeroes both meters',
+    m.p1.meter === 0 && m.p2.meter === 0,
+    `meters=${m.p1.meter}/${m.p2.meter}`);
+  check('rematch resets round and wins',
+    m.round === 1 && m.p1.roundsWon === 0 && m.p2.roundsWon === 0,
+    `round=${m.round} wins=${m.p1.roundsWon}/${m.p2.roundsWon}`);
+  // Between rounds the meter is still preserved (resetRound untouched).
+  const n = createMatch({ mode: 'versus', seed: 7 });
+  introDone(n);
+  n.p1.meter = 230;
+  n.p2.meter = 160;
+  resetRound(n);
+  check('resetRound still preserves meter',
+    n.p1.meter === 230 && n.p2.meter === 160,
+    `meters=${n.p1.meter}/${n.p2.meter}`);
+}
+
+// 51. J2r8 fix: a cross-up guard counters on its starting tick.
+// Raka crossed to Kirana's left while airborne; Kirana still faces right
+// from the previous tick. She presses right (away from Raka's new side).
+// The guard clock must use the FINAL facing (left after she turns), not
+// the stale right-facing: guardTimer 0 -> counter reflects 82 (1.5x55).
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  m.phase = 'fight';
+  Object.assign(m.p1, {
+    x: 599, y: 590, vx: -2.94, vy: 5, facing: -1,
+    onGround: false, state: 'jump',
+  });
+  Object.assign(m.p2, {
+    x: 600, facing: 1, guardTimer: 99, _wasBlocking: false,
+  });
+  startMove(m, m.p1, FIGHTERS.raka.moves.lightAir);
+  m.p1.moveFrame = 5;
+  stepMatch(m, {}, { right: true });
+  check('cross-up guard turns to face the attacker',
+    m.p2.facing === -1, `facing=${m.p2.facing}`);
+  check('cross-up guard starts the clock on its first tick',
+    m.p2.guardTimer === 0, `guardTimer=${m.p2.guardTimer}`);
+  check('cross-up guard counters for 82, defender unharmed',
+    m.p1.hp === 918 && m.p2.hp === MAX_HP,
+    `p1 hp=${m.p1.hp} p2 hp=${m.p2.hp}`);
+  check('cross-up guard emits a counter event',
+    m.events.some((e) => e.type === 'counter'));
+}
+
+// 52. J2r8 fix, boundary the other way: the cross-up guard gains no extra
+// tick — a guard actually begun 7 ticks before impact reads 7 and blocks.
+{
+  const m = createMatch({ mode: 'versus', seed: 7 });
+  m.phase = 'fight';
+  Object.assign(m.p1, {
+    x: 599, y: 590, vx: -2.94, vy: 5, facing: -1,
+    onGround: false, state: 'jump',
+  });
+  Object.assign(m.p2, {
+    x: 600, facing: 1, guardTimer: 99, _wasBlocking: false,
+  });
+  let clockOk = true;
+  for (let age = 0; age <= 7; age += 1) {
+    prepareFighterTick(m, m.p2, m.p1, { right: true });
+    if (m.p2.guardTimer !== age) clockOk = false;
+  }
+  check('cross-up guard clock counts 0..7 with no extra tick',
+    clockOk, `guardTimer=${m.p2.guardTimer}`);
+  const result = resolveHitEvent(
+    m, m.p1, m.p2, FIGHTERS.raka.moves.lightAir,
+  );
+  check('cross-up guard at 7 frames blocks for chip 5, no reflect',
+    result === 'block' && m.p2.hp === 995 && m.p1.hp === MAX_HP,
+    `result=${result} p2 hp=${m.p2.hp} p1 hp=${m.p1.hp}`);
+}
+
+// 53. J2r9 fix N1: a wake-up hit preserves the completed combo —
+// the down-recovery clear emits 'combo-end' for the old route before
+// the new hit starts a fresh combo in the same tick.
+{
+  const m = createMatch({ mode: 'training', seed: 7 });
+  introDone(m);
+  m.p1.x = 470;
+  m.p2.x = 530;
+  m.p1.combo = 2;
+  m.p1.comboMoves = ['heavyCrouch', 'lightAir'];
+  m.p1.comboDamage = 145;
+  m.p2.state = 'down';
+  m.p2._stun = 1;
+  startMove(m, m.p1, FIGHTERS.raka.moves.lightStand);
+  m.p1.moveFrame = 5;
+  stepMatch(m, {}, {});
+  const ended = m.events.find((e) =>
+    e.type === 'combo-end' &&
+    e.attacker === 'p1' &&
+    JSON.stringify(e.comboMoves) ===
+      JSON.stringify(['heavyCrouch', 'lightAir']) &&
+    e.comboDamage === 145,
+  );
+  check('wake-up recovery emits combo-end for the completed route',
+    ended !== undefined, `events=${JSON.stringify(m.events.map((e) => e.type))}`);
+  check('wake-up hit starts a fresh one-hit combo',
+    m.p1.combo === 1 &&
+    JSON.stringify(m.p1.comboMoves) === JSON.stringify(['lightStand']),
+    `combo=${m.p1.combo} moves=${JSON.stringify(m.p1.comboMoves)}`);
+}
+
+// 54. J2r9 fix N2: paused dojo R calls resetRound (not resetMatch) —
+// round 2, a round win and meter survive the paused reset.
+{
+  const m = createMatch({ mode: 'training', seed: 7 });
+  introDone(m);
+  m.round = 2;
+  m.p1.roundsWon = 1;
+  m.p1.meter = 230;
+  m.p2.meter = 160;
+  m.p1.hp = 500;
+  m.p1.x = 700;
+  const ui = createUI();
+  ui.screen = 'pause';
+  ui.prevScreen = 'training';
+  const input = createInput();
+  input.resetPressed = true;
+  const game = {
+    ui, input, match: m, audio: null,
+    fx: { announcements: [] }, save: loadSave(),
+    mode: 'training', ladderIndex: 0,
+    resultsShown: false, resultsTimer: 0,
+    trialSnapshot: [], trialDamage: 0, menu: {},
+  };
+  update(game);
+  check('paused dojo reset keeps the round number',
+    m.round === 2, `round=${m.round}`);
+  check('paused dojo reset keeps round wins and meter',
+    m.p1.roundsWon === 1 && m.p1.meter === 230 && m.p2.meter === 160,
+    `wins=${m.p1.roundsWon} meters=${m.p1.meter}/${m.p2.meter}`);
+  check('paused dojo reset restores positions and HP',
+    m.p1.x === 470 && m.p2.x === 810 && m.p1.hp === MAX_HP,
+    `x=${m.p1.x}/${m.p2.x} hp=${m.p1.hp}`);
+  check('paused dojo reset returns to training',
+    ui.screen === 'training', `screen=${ui.screen}`);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
